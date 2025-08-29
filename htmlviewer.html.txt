@@ -1,0 +1,383 @@
+<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mario Tarzı – Gelişmiş HTML5 Platformer</title><style>:root{--bg1:#9ad1ff;--bg2:#eaf6ff;--ui:#111;--ui-soft:rgba(255,255,255,.75)}*{box-sizing:border-box}body,html{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:linear-gradient(180deg,var(--bg1),var(--bg2))}.wrap{display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px}canvas{width:min(100vw - 24px,1060px);aspect-ratio:16/9;background:0 0;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.18);image-rendering:pixelated}.hud{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center}.pill{padding:6px 12px;border-radius:999px;background:var(--ui-soft);backdrop-filter:blur(6px);font-weight:700}.btn{cursor:pointer;border:none;padding:8px 14px;border-radius:999px;background:var(--ui);color:#fff;font-weight:800;box-shadow:0 6px 14px rgba(0,0,0,.22)}.controls{font-size:14px;opacity:.85}</style></head><body><div class="wrap"><canvas id="game" width="1066" height="600"></canvas><div class="hud"><div class="pill" id="coins">💰 0</div><div class="pill" id="lives">❤️ 3</div><div class="pill" id="status">Hazır</div><button class="btn" id="restart">Yeniden Başlat (R)</button></div><div class="controls">Kontroller: ←/→ veya A/D · Zıpla: Space/↑/W · Uzun zıplama: Space basılı tut · R: reset</div></div><script>/*****
+  Gelişmiş Mario benzeri motor
+  - Tilemap tabanlı çarpışma
+  - Coyote time + jump buffer (daha iyi his)
+  - Değişken zıplama yüksekliği (butona basılı tut)
+  - Parallax arka plan (dağ/tepe/bulut)
+  - Sprite benzeri görseller (yerleşik, assets yok)
+  - Coin animasyonu, düşman stomping, can sistemi
+*****/
+
+// --- Ayarlar
+const TILE = 32;
+const W = 1066, H = 600;
+const GRAVITY = 0.45;
+const MOVE_ACCEL = 0.8;
+const MOVE_DECAY = 0.80; // sürtünme
+const MAX_SPEED = 5.2;
+const JUMP_VEL = 10.4;
+const COYOTE_FRAMES = 8;   // zeminden ayrıldıktan sonra izin
+const JUMP_BUFFER = 8;     // erken jump input buffer
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// --- Giriş
+const keys = {left:false,right:false,jump:false};
+addEventListener('keydown',e=>{
+  if(['ArrowLeft','a','A'].includes(e.key)) keys.left = true;
+  if(['ArrowRight','d','D'].includes(e.key)) keys.right = true;
+  if(['ArrowUp','w','W',' '].includes(e.key)) keys.jump = true;
+  if(e.key==='r'||e.key==='R') restart();
+});
+addEventListener('keyup',e=>{
+  if(['ArrowLeft','a','A'].includes(e.key)) keys.left = false;
+  if(['ArrowRight','d','D'].includes(e.key)) keys.right = false;
+  if(['ArrowUp','w','W',' '].includes(e.key)) keys.jump = false;
+});
+
+document.getElementById('restart').onclick = () => restart();
+
+// --- Basit SFX (WebAudio ile asset'siz)
+const AC = new (window.AudioContext||window.webkitAudioContext)();
+function beep(type='sine', f=880, dur=0.08, vol=0.08){
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+  o.type=type; o.frequency.value=f; o.connect(g); g.connect(AC.destination);
+  g.gain.value=vol; const now = AC.currentTime; o.start(); o.stop(now+dur);
+}
+
+// --- Fayans türleri
+const T = {
+  empty:0, solid:1, coin:2, spike:3, brick:4
+};
+
+// --- Level tanımı (tilemap)
+// 0 boş, 1 zemin, 2 coin, 3 diken, 4 tuğla
+const level = {
+  width: 240, height: 22,
+  tiles: []
+};
+// Harita üretimi
+(function buildLevel(){
+  const w = level.width, h = level.height; level.tiles = new Array(w*h).fill(0);
+  const idx = (x,y)=>y*w+x;
+  // uzun zemini çiz
+  for(let x=0;x<w;x++){
+    const groundY = 18 + Math.floor(Math.sin(x/14)*1); // hafif dalga
+    for(let y=groundY;y<h;y++) level.tiles[idx(x,y)] = T.solid;
+  }
+  // platformlar
+  const platforms = [
+    [20,14,6],[34,12,6],[46,10,6],[60,12,5],
+    [74,10,7],[92,12,6],[110,10,6],[128,12,8],
+    [150,11,6],[166,9,7],[184,11,6],[202,10,10]
+  ];
+  for(const [sx,sy,len] of platforms){ for(let x=sx;x<sx+len;x++) level.tiles[idx(x,sy)] = T.solid; }
+  // tuğlalar ve coinler
+  for(let x=22;x<210;x+=6){ level.tiles[idx(x, 8 + ((x>>1)%3))] = T.brick; }
+  const coinSpots = [[22,13],[35,11],[47,9],[75,9],[93,11],[111,9],[151,10],[167,8],[185,10],[205,9]];
+  for(const [cx,cy] of coinSpots){ level.tiles[idx(cx,cy)] = T.coin; }
+  // dikenler
+  for(let x=138;x<144;x++) level.tiles[idx(x,17)] = T.spike;
+  level.goalX = 228*TILE;
+})();
+
+// --- Kamera
+const camera = {x:0,y:0};
+
+// --- Oyuncu
+const playerStart = {x: 6*TILE, y: 12*TILE};
+let player, lives, coins, status, win, dead;
+let coyote=0, jbuf=0;
+
+function restart(){
+  player = {x:playerStart.x, y:playerStart.y, vx:0, vy:0, w:26, h:30, onGround:false, jumpHeld:false};
+  lives = 3; coins = 0; win=false; dead=false; status='Hazır';
+  coyote=0; jbuf=0; updateHUD();
+}
+
+function updateHUD(){
+  document.getElementById('coins').textContent = `💰 ${coins}`;
+  document.getElementById('lives').textContent = `❤️ ${lives}`;
+  document.getElementById('status').textContent = win ? '🏁 Seviye Bitti!' : (dead ? '💀 Yandın!' : status);
+}
+
+restart();
+
+// --- Fayans yardımcıları
+function tileAt(px,py){
+  const x = Math.floor(px/TILE), y = Math.floor(py/TILE);
+  if(x<0||y<0||x>=level.width||y>=level.height) return T.solid; // sınır dışı = katı
+  return level.tiles[y*level.width + x];
+}
+function rectVsWorld(r){
+  // AABB vs grid: dört köşe ve ayak/baş çizgileri kontrol
+  const pts = [
+    [r.x, r.y], [r.x+r.w, r.y], [r.x, r.y+r.h], [r.x+r.w, r.y+r.h]
+  ];
+  return pts.map(([x,y])=>tileAt(x,y));
+}
+
+// --- Düşmanlar (devriye)
+const enemies = [
+  {x: 45*TILE, y: 17*TILE, w:26, h:26, min: 42*TILE, max: 54*TILE, vx: 1.2},
+  {x: 120*TILE, y: 17*TILE, w:26, h:26, min: 118*TILE, max: 132*TILE, vx: 1.6},
+  {x: 176*TILE, y: 16*TILE, w:26, h:26, min: 172*TILE, max: 186*TILE, vx: 1.8},
+];
+
+// --- Coin animasyonu
+let coinPhase = 0;
+
+// --- Oyun döngüsü
+let last=0; requestAnimationFrame(loop);
+function loop(ts){ const dt = Math.min(32, ts-last); last=ts; update(dt/16.67); render(); requestAnimationFrame(loop); }
+
+function update(dt){
+  if(win || dead) return;
+
+  // Giriş -> hız
+  if(keys.left) player.vx -= MOVE_ACCEL*dt; if(keys.right) player.vx += MOVE_ACCEL*dt;
+  if(!keys.left && !keys.right) player.vx *= MOVE_DECAY; // sürtünme
+  player.vx = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, player.vx));
+
+  // Jump buffer ve coyote
+  if(keys.jump){ jbuf = JUMP_BUFFER; } else { jbuf = Math.max(0, jbuf-1); }
+  if(player.onGround) coyote = COYOTE_FRAMES; else coyote = Math.max(0, coyote-1);
+
+  // Zıplama
+  if(jbuf>0 && coyote>0){
+    player.vy = -JUMP_VEL; player.onGround=false; jbuf=0; coyote=0; player.jumpHeld=true; beep('triangle', 1100, .07, .08);
+  }
+  // Basılı tutma = daha uzun zıplama (temel)
+  if(!keys.jump && player.jumpHeld && player.vy < -2){ player.vy *= 0.65; player.jumpHeld=false; }
+
+  // Yerçekimi
+  player.vy += GRAVITY*dt*60;
+  if(player.vy>16) player.vy=16;
+
+  // Hareket & dünya çarpışma (ayrı eksen çözümü)
+  moveAndCollide(player, player.vx*dt*60, 0);
+  moveAndCollide(player, 0, player.vy*dt*60);
+
+  // Düşman hareketi ve çarpışma
+  for(const e of enemies){
+    e.x += e.vx*dt*60;
+    if(e.x < e.min){ e.x = e.min; e.vx*=-1; }
+    if(e.x+e.w > e.max){ e.x = e.max - e.w; e.vx*=-1; }
+
+    // oyuncu teması
+    if(aabbIntersect(player,e)){
+      // üstten stomp
+      if(player.vy>0 && player.y+player.h - e.y < 14){
+        player.vy = -JUMP_VEL*0.6; // sekme
+        e.vx*=-1; e.x += e.vx*8; beep('square', 700, .06, .07);
+      } else {
+        killPlayer();
+      }
+    }
+  }
+
+  // Coin toplama (raycast merkez)
+  const cx = Math.floor((player.x+player.w/2)/TILE), cy = Math.floor((player.y+player.h/2)/TILE);
+  pickCoin(cx,cy); pickCoin(cx+1,cy); pickCoin(cx-1,cy); // yakın komşular
+
+  // Hedefe varış
+  if(player.x > level.goalX){ win = true; status='🏁 Kazandın!'; updateHUD(); beep('sine', 1200, .14, .1); }
+
+  // Kamera takip
+  camera.x = clamp(player.x - W/2 + player.w/2, 0, level.goalX - W + 200);
+  camera.y = 0;
+
+  coinPhase += dt*0.18;
+}
+
+function killPlayer(){
+  if(dead) return; dead=true; lives--; status='💀 Yandın!'; updateHUD(); beep('sawtooth', 220, .2, .09);
+  setTimeout(()=>{
+    if(lives<0){ restart(); }
+    else { player.x = playerStart.x; player.y = playerStart.y; player.vx=player.vy=0; dead=false; status='Devam'; updateHUD(); }
+  }, 650);
+}
+
+function pickCoin(tx,ty){
+  if(tx<0||ty<0||tx>=level.width||ty>=level.height) return;
+  const i = ty*level.width + tx;
+  if(level.tiles[i]===T.coin){ level.tiles[i]=T.empty; coins++; updateHUD(); beep('square', 1200, .06, .08); }
+}
+
+function moveAndCollide(p, dx, dy){
+  let nx = p.x + dx, ny = p.y + dy;
+  const bounds = {x:nx, y:ny, w:p.w, h:p.h};
+
+  // Yatay
+  if(dx!==0){
+    const step = Math.sign(dx);
+    for(let i=0;i<Math.abs(dx);i++){
+      bounds.x += step;
+      if(isSolidRect(bounds)) { bounds.x -= step; p.vx = 0; break; }
+    }
+  }
+  // Dikey
+  if(dy!==0){
+    const step = Math.sign(dy);
+    p.onGround = false;
+    for(let i=0;i<Math.abs(dy);i++){
+      bounds.y += step;
+      if(isSolidRect(bounds)){
+        bounds.y -= step; p.vy = 0; if(step>0) p.onGround = true; break;
+      }
+    }
+  }
+  p.x = bounds.x; p.y = bounds.y;
+
+  // Diken teması
+  if(rectHitsSpike(bounds)) killPlayer();
+}
+
+function isSolidRect(r){
+  const tiles = rectCoveredTiles(r);
+  for(const [tx,ty] of tiles){ if(tileAt(tx*TILE, ty*TILE)===T.solid || tileAt(tx*TILE, ty*TILE)===T.brick) return true; }
+  return false;
+}
+function rectHitsSpike(r){
+  const tiles = rectCoveredTiles(r);
+  for(const [tx,ty] of tiles){ if(tileAt(tx*TILE, ty*TILE)===T.spike) return true; }
+  return false;
+}
+function rectCoveredTiles(r){
+  const x0 = Math.floor(r.x/TILE), x1 = Math.floor((r.x+r.w-1)/TILE);
+  const y0 = Math.floor(r.y/TILE), y1 = Math.floor((r.y+r.h-1)/TILE);
+  const out=[]; for(let y=y0;y<=y1;y++) for(let x=x0;x<=x1;x++) out.push([x,y]); return out;
+}
+
+function aabbIntersect(a,b){ return a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y; }
+function clamp(v,a,b){ return Math.max(a, Math.min(b,v)); }
+
+// --- Çizim: yerleşik sprites/tiles (offscreen canvas ile)
+const tileAtlas = document.createElement('canvas'); tileAtlas.width=tileAtlas.height=TILE*4; const ta = tileAtlas.getContext('2d');
+function drawTiles(){
+  // 1: solid (çim + toprak)
+  const g = ta;
+  // zemin
+  g.fillStyle = '#5fb64a'; g.fillRect(0,0,TILE,TILE);
+  g.fillStyle = '#4aa03a'; for(let i=0;i<8;i++){ g.fillRect(i*4, 10 + (i%2), 3, 6); }
+  // toprak gövde
+  g.fillStyle = '#7a4e2b'; g.fillRect(0,12,TILE,TILE-12);
+  g.fillStyle = '#6b4326'; for(let y=16;y<TILE;y+=6){ for(let x= (y%12?0:3); x<TILE; x+=6){ g.fillRect(x,y,3,3); }}
+  // 4: brick
+  const bx=TILE*3; g.fillStyle='#b24a40'; g.fillRect(bx,0,TILE,TILE);
+  g.fillStyle='#752a25'; for(let y=4;y<TILE;y+=8){ for(let x=(y%16?0:8); x<TILE; x+=16){ g.fillRect(bx+x,y,8,2); }}
+  for(let y=0;y<TILE;y+=8){ g.fillRect(bx,y,TILE,2); }
+  // 3: spike
+  const sx=TILE*2; g.fillStyle='#cfd8dc'; g.fillRect(sx,0,TILE,TILE);
+  g.fillStyle='#eceff1'; for(let i=0;i<4;i++){ g.beginPath(); g.moveTo(sx+i*8+2,TILE-2); g.lineTo(sx+i*8+6,8); g.lineTo(sx+i*8+10,TILE-2); g.closePath(); g.fill(); }
+}
+
+drawTiles();
+
+function drawTile(type, x, y){
+  if(type===T.solid) ctx.drawImage(tileAtlas, 0,0, TILE,TILE, x-camera.x, y-camera.y, TILE,TILE);
+  else if(type===T.spike) ctx.drawImage(tileAtlas, TILE*2,0, TILE,TILE, x-camera.x, y-camera.y, TILE,TILE);
+  else if(type===T.brick) ctx.drawImage(tileAtlas, TILE*3,0, TILE,TILE, x-camera.x, y-camera.y, TILE,TILE);
+}
+
+// Oyuncu sprite (basit anim)
+function drawPlayer(p){
+  const px = Math.floor(p.x - camera.x), py = Math.floor(p.y - camera.y);
+  // gölge
+  ctx.globalAlpha=.2; ctx.beginPath(); ctx.ellipse(px+p.w/2, py+p.h, 16, 5, 0, 0, Math.PI*2); ctx.fillStyle='#000'; ctx.fill(); ctx.globalAlpha=1;
+  // gövde
+  const running = Math.abs(p.vx)>0.2 && p.onGround;
+  const phase = (performance.now()/90)%2;
+  const leg = running ? Math.sin(phase*Math.PI)*4 : 0;
+  ctx.fillStyle='#ffcc66'; // yüz
+  ctx.fillRect(px+6, py+2, 14, 12);
+  ctx.fillStyle='#2b62ff'; // gövde
+  ctx.fillRect(px+3, py+14, 20, 12);
+  ctx.fillStyle='#333'; // bacaklar
+  ctx.fillRect(px+4+leg, py+26, 8, 6);
+  ctx.fillRect(px+14-leg, py+26, 8, 6);
+  ctx.fillStyle='#000'; // göz
+  ctx.fillRect(px+14, py+6, 2, 2);
+}
+
+// Düşman sprite (kaplumbağa gibi)
+function drawEnemy(e){
+  const ex = Math.floor(e.x - camera.x), ey = Math.floor(e.y - camera.y);
+  ctx.fillStyle = '#3e8e41';
+  ctx.fillRect(ex, ey, e.w, e.h);
+  ctx.fillStyle = '#2a6b2d'; ctx.fillRect(ex, ey+e.h-10, e.w, 10);
+  ctx.fillStyle = '#fff'; ctx.fillRect(ex+6, ey+8, 6, 6); ctx.fillStyle='#000'; ctx.fillRect(ex+9, ey+11, 2, 2);
+}
+
+// Coin çizimi (yan dönme animasyonu)
+function drawCoin(tx,ty){
+  const x = tx*TILE + TILE/2 - camera.x, y = ty*TILE + TILE/2 - camera.y;
+  const s = 10 + Math.sin(coinPhase + (tx+ty)) * 4;
+  ctx.fillStyle = '#f4c842'; ctx.beginPath(); ctx.ellipse(x, y, s, 10, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fillRect(x-1, y-8, 2, 6);
+}
+
+// Parallax arka plan
+function drawParallax(){
+  // bulutlar
+  ctx.globalAlpha=.25; ctx.fillStyle='#fff';
+  for(let i=0;i<8;i++){
+    const bx = (i*260 - (camera.x*0.35)%260);
+    ctx.beginPath(); ctx.arc(bx, 110, 36, 0, Math.PI*2);
+    ctx.arc(bx+36, 110, 28, 0, Math.PI*2);
+    ctx.arc(bx+18, 92, 28, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // tepe/dağlar
+  ctx.fillStyle='#7ec0ee'; ctx.fillRect(0,0,W, H);
+  ctx.fillStyle='#8dc6ff';
+  const ox = -(camera.x*0.2)%W; ctx.fillRect(ox, 300, W, 200); ctx.fillRect(ox+W, 300, W, 200);
+  ctx.fillStyle='#7ab0ea';
+  ctx.beginPath();
+  const mx = - (camera.x*0.15)%W; const base=360;
+  ctx.moveTo(mx-40, base);
+  for(let i=0;i<8;i++){
+    const x = mx + i*140; ctx.lineTo(x, base-80); ctx.lineTo(x+70, base);
+  }
+  ctx.lineTo(mx+8*140+70, base); ctx.closePath(); ctx.fill();
+}
+
+function render(){
+  ctx.clearRect(0,0,W,H);
+  drawParallax();
+
+  // görünür alan tile çizimi
+  const x0 = Math.floor(camera.x/TILE)-1, x1 = Math.floor((camera.x+W)/TILE)+1;
+  const y0 = 0, y1 = level.height;
+  for(let y=y0;y<y1;y++){
+    for(let x=x0;x<=x1;x++){
+      if(x<0||y<0||x>=level.width||y>=level.height) continue;
+      const t = level.tiles[y*level.width + x];
+      if(t===T.solid||t===T.brick||t===T.spike) drawTile(t, x*TILE, y*TILE);
+      else if(t===T.coin) drawCoin(x,y);
+    }
+  }
+
+  // bitiş direği
+  const gx = level.goalX - camera.x; ctx.fillStyle='#7a6c5d'; ctx.fillRect(gx, 18*TILE-90, 10, 160);
+  ctx.fillStyle='#00c853'; ctx.beginPath(); ctx.moveTo(gx+10, 18*TILE-80); ctx.lineTo(gx+60, 18*TILE-60); ctx.lineTo(gx+10, 18*TILE-40); ctx.closePath(); ctx.fill();
+
+  // düşmanlar
+  for(const e of enemies) drawEnemy(e);
+
+  // oyuncu
+  drawPlayer(player);
+
+  // üst bilgilendirme
+  ctx.fillStyle='rgba(0,0,0,.5)'; ctx.font='14px system-ui';
+  ctx.fillText(`X:${Math.floor(player.x)}  Y:${Math.floor(player.y)}  vx:${player.vx.toFixed(2)} vy:${player.vy.toFixed(2)}`, 10, 18);
+
+  if(win||dead){
+    ctx.fillStyle='rgba(0,0,0,.45)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff'; ctx.font='bold 32px system-ui'; ctx.textAlign='center';
+    ctx.fillText(win?'🏁 Kazandın!':'💀 Yandın!', W/2, H/2-6);
+    ctx.font='18px system-ui'; ctx.fillText('R ile yeniden başlat', W/2, H/2+26); ctx.textAlign='left';
+  }
+}</script></body></html>
